@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% if plan %}{{ plan.start.label }} → {{ plan.finish.label }} · {% endif %}Fuel route planner</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<style>
+  :root { --ink:#1d2329; --muted:#5f6b76; --line:#e3e7ea; --accent:#1769aa; --fuel:#d9480f; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); display:flex; height:100vh; }
+  aside { width:380px; flex:none; overflow:auto; border-right:1px solid var(--line); padding:18px 20px; background:#fff; }
+  #map { flex:1; }
+  h1 { font-size:17px; margin:0 0 2px; }
+  .sub { color:var(--muted); margin-bottom:14px; }
+  .kpis { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:12px 0 16px; }
+  .kpi { border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .kpi b { display:block; font-size:18px; font-variant-numeric:tabular-nums; }
+  .kpi span { color:var(--muted); font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:6px 4px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  td.n { text-align:right; white-space:nowrap; }
+  .badge { display:inline-flex; width:20px; height:20px; border-radius:50%; background:var(--fuel); color:#fff; font-size:11px; font-weight:600; align-items:center; justify-content:center; }
+  .note { color:var(--muted); font-size:12px; margin-top:14px; }
+  .err { color:#b42318; }
+  .stop-icon { background:var(--fuel); color:#fff; border:2px solid #fff; border-radius:50%; font:600 11px/18px system-ui; text-align:center; box-shadow:0 1px 3px rgba(0,0,0,.4); }
+  @media (max-width:760px){ body{flex-direction:column} aside{width:auto;height:45vh;border-right:0;border-bottom:1px solid var(--line)} }
+</style>
+</head>
+<body>
+<aside>
+{% if error %}
+  <h1>Could not plan this trip</h1>
+  <p class="err">{{ error.detail }}</p>
+  {% if error.hint %}<p>{{ error.hint }}</p>{% endif %}
+{% else %}
+  <h1>{{ plan.start.label }} → {{ plan.finish.label }}</h1>
+  <div class="sub">{{ plan.route.distance_miles }} mi · {{ plan.route.duration_hours }} h driving · {{ plan.vehicle.range_miles|floatformat:0 }} mi range, {{ plan.vehicle.mpg|floatformat:0 }} mpg</div>
+  <div class="kpis">
+    <div class="kpi"><b>${{ plan.summary.total_fuel_cost|floatformat:2 }}</b><span>fuel cost on route</span></div>
+    <div class="kpi"><b>{{ plan.summary.number_of_stops }}</b><span>fuel stops</span></div>
+    <div class="kpi"><b>{{ plan.summary.total_gallons_purchased|floatformat:1 }} gal</b><span>purchased</span></div>
+    <div class="kpi"><b>{% if plan.summary.average_price_paid %}${{ plan.summary.average_price_paid|floatformat:3 }}{% else %}–{% endif %}</b><span>avg price paid / gal</span></div>
+  </div>
+  {% if plan.fuel_stops %}
+  <table>
+    <thead><tr><th></th><th>Station</th><th class="n">Mile</th><th class="n">$/gal</th><th class="n">Gal</th><th class="n">Cost</th></tr></thead>
+    <tbody>
+    {% for s in plan.fuel_stops %}
+      <tr><td><span class="badge">{{ s.stop }}</span></td>
+          <td>{{ s.name }}<br><span class="sub">{{ s.city }}, {{ s.state }}</span></td>
+          <td class="n">{{ s.route_mile|floatformat:0 }}</td><td class="n">{{ s.price_per_gallon|floatformat:3 }}</td>
+          <td class="n">{{ s.gallons|floatformat:1 }}</td><td class="n">${{ s.cost|floatformat:2 }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>No fuel stop needed: the starting tank covers the whole trip.</p>
+  {% endif %}
+  <p class="note">Starts with {{ plan.vehicle.start_fuel_gallons|floatformat:1 }} gal in a {{ plan.vehicle.tank_gallons|floatformat:0 }} gal tank; trip burns {{ plan.summary.total_gallons_used|floatformat:1 }} gal.
+  {{ plan.summary.stations_considered }} stations within {{ plan.summary.max_detour_miles|floatformat:0 }} mi of the route were considered.
+  Routing calls: {{ plan.meta.external_api_calls.routing }}{% if plan.meta.route_from_cache %} (cached){% endif %}.</p>
+{% endif %}
+</aside>
+<div id="map"></div>
+{% if plan %}{{ plan.map|json_script:"plan-geojson" }}{% endif %}
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+        integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script>
+  const map = L.map('map');
+  // OSM's tile server blocks requests without a Referer ("Access blocked" tiles), so send
+  // the page origin explicitly (Django's default Referrer-Policy would strip it).
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  }).addTo(map);
+  const el = document.getElementById('plan-geojson');
+  if (!el) { map.setView([39.5, -98.35], 4); }
+  else {
+    const fc = JSON.parse(el.textContent);
+    const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const layer = L.geoJSON(fc, {
+      style: { color: '#1769aa', weight: 5, opacity: .85 },
+      pointToLayer: (f, latlng) => {
+        const p = f.properties;
+        if (p.kind === 'fuel_stop') {
+          return L.marker(latlng, { icon: L.divIcon({ className: 'stop-icon', html: p.stop, iconSize: [22, 22] }) })
+            .bindPopup(`<b>${p.stop}. ${esc(p.name)}</b><br>${esc(p.address)}<br>${esc(p.city)}, ${esc(p.state)}<br>` +
+                       `$${p.price_per_gallon.toFixed(3)}/gal · ${p.gallons.toFixed(1)} gal · <b>$${p.cost.toFixed(2)}</b><br>` +
+                       `route mile ${p.route_mile}`);
+        }
+        return L.circleMarker(latlng, { radius: 8, color: '#fff', weight: 2, fillOpacity: 1,
+                                        fillColor: p.kind === 'start' ? '#2b8a3e' : '#1d2329' })
+          .bindPopup(`<b>${p.kind === 'start' ? 'Start' : 'Finish'}</b><br>${esc(p.label)}`);
+      }
+    }).addTo(map);
+    map.fitBounds(layer.getBounds(), { padding: [30, 30] });
+  }
+</script>
+</body>
+</html>
